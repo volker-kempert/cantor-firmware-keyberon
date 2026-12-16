@@ -11,6 +11,7 @@ use keyberon::debounce::Debouncer;
 use keyberon::key_code::KbHidReport;
 use keyberon::layout::{CustomEvent, Event, Layout};
 use keyberon::matrix::DirectPinMatrix;
+use layout::CustomAction;
 use nb::block;
 use stm32f4xx_hal as hal;
 use usb_device::bus::UsbBusAllocator;
@@ -21,6 +22,7 @@ use usb_device::prelude::*;
 use panic_probe as _;
 
 pub mod layout;
+pub mod macos;
 
 /// USB VIP for a generic keyboard from
 /// https://github.com/obdev/v-usb/blob/master/usbdrv/USB-IDs-for-free.txt
@@ -64,7 +66,7 @@ mod app {
         usb_dev: UsbDevice,
         usb_class: UsbClass,
         #[lock_free]
-        layout: Layout<12, 4, 4, ()>,
+        layout: Layout<12, 4, 4, CustomAction>,
     }
 
     // local resources (between tasks)
@@ -229,7 +231,7 @@ mod app {
 
     /// Check all switches for their state, register corresponding events, and
     /// spawn generation of a USB keyboard report (including layout event processing)
-    #[task(binds=TIM2, priority=1, local=[debouncer, matrix, timer, serial_tx], shared=[usb_dev, usb_class, layout])]
+    #[task(binds=TIM2, priority=1, local=[debouncer, matrix, timer, serial_tx, mac_mode: bool = false], shared=[usb_dev, usb_class, layout])]
     fn tick(mut cx: tick::Context) {
         // defmt::info!("Processing keyboard events");
         let is_host = cx.shared.usb_dev.lock(|d| d.state()) == UsbDeviceState::Configured;
@@ -259,15 +261,19 @@ mod app {
             // }
         }
 
-        let tick = cx.shared.layout.tick();
-        match tick {
-            CustomEvent::Release(()) => unsafe { cortex_m::asm::bootload(0x1FFF0000 as _) },
-            _ => (),
+        if let CustomEvent::Press(CustomAction::ToggleMacMode) = cx.shared.layout.tick() {
+            *cx.local.mac_mode = !*cx.local.mac_mode;
+            defmt::info!("Mac mode: {}", *cx.local.mac_mode);
         }
 
         // if this is the USB-side, send a USB keyboard report
         if is_host {
-            let report: KbHidReport = cx.shared.layout.keycodes().collect();
+            let keycodes = cx.shared.layout.keycodes();
+            let report: KbHidReport = if *cx.local.mac_mode {
+                macos::translate(keycodes)
+            } else {
+                keycodes.collect()
+            };
             if cx
                 .shared
                 .usb_class
